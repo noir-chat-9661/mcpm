@@ -40,3 +40,5 @@ jobs:
         run: |
           go build -o bin/mcpm ./cmd/mcpm
           go build -o bin/mcpmd ./cmd/mcpmd
+          GOOS=windows GOARCH=amd64 go build -o bin/mcpm.exe ./cmd/mcpm
+          GOOS=windows GOARCH=amd64 go build -o bin/mcpmd.exe ./cmd/mcpmd
