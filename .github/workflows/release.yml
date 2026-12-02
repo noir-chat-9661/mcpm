@@ -33,7 +33,7 @@ jobs:
             for GOARCH in amd64 arm64; do
               STAGE="mcpm_${VERSION}_${GOOS}_${GOARCH}"
               mkdir -p "dist/${STAGE}"
-              CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "dist/${STAGE}/mcpm" ./cmd/mcpm
+              CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "dist/${STAGE}/mcpm" ./cmd/mcpm
               CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "dist/${STAGE}/mcpmd" ./cmd/mcpmd
               cp README.md LICENSE "dist/${STAGE}/"
               tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
@@ -43,7 +43,7 @@ jobs:
           for GOARCH in amd64 arm64; do
             STAGE="mcpm_${VERSION}_windows_${GOARCH}"
             mkdir -p "dist/${STAGE}"
-            CGO_ENABLED=0 GOOS=windows GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "dist/${STAGE}/mcpm.exe" ./cmd/mcpm
+            CGO_ENABLED=0 GOOS=windows GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "dist/${STAGE}/mcpm.exe" ./cmd/mcpm
             CGO_ENABLED=0 GOOS=windows GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "dist/${STAGE}/mcpmd.exe" ./cmd/mcpmd
             cp README.md LICENSE "dist/${STAGE}/"
             (cd dist && zip -rq "${STAGE}.zip" "${STAGE}")

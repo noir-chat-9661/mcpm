@@ -22,6 +22,8 @@ import (
 	"github.com/noir-chat-9661/mcpm/internal/core"
 )
 
+var version = "dev"
+
 type cliArgs struct {
 	command    string
 	positional []string
@@ -43,6 +45,7 @@ func parseArgs(argv []string) cliArgs {
 		"unified":    true,
 		"per-server": true,
 		"no-disc":    true,
+		"force":      true,
 		"help":       true,
 		"h":          true,
 	}
@@ -173,6 +176,13 @@ func run(a cliArgs) error {
 
 	case "logs":
 		return cmdLogs(a)
+
+	case "update":
+		return cmdUpdate(a)
+
+	case "version", "--version", "-v":
+		fmt.Printf("mcpm %s\n", version)
+		return nil
 
 	case "shutdown":
 		var res struct{ OK bool }
@@ -565,6 +575,9 @@ mcpm 自体は操作・ブリッジ用のクライアント（叩き台）であ
   mcpm client-config [--http] [--per-server]
                                         クライアントに設定する mcpServers JSON を出力する（デフォルトは統括1エントリ）
   mcpm logs <name> [-n <行数>] [-f]     ログを表示する（_daemon で mcpmd のログ）
+  mcpm update [--version <vX.Y.Z>] [--force]
+                                        GitHub Releases から最新バイナリへセルフアップデートする
+  mcpm version                          バージョンを表示する
   mcpm shutdown                         実プロセス (mcpmd) と全 MCP プロセスを完全停止する
 `)
 }
