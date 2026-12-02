@@ -12,24 +12,28 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/noir-chat-9661/mcpm/internal/core"
 )
 
 func resolveDaemonBinary() (string, error) {
+	binName := "mcpmd"
+	if runtime.GOOS == "windows" {
+		binName = "mcpmd.exe"
+	}
 	if exe, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), "mcpmd")
+		sibling := filepath.Join(filepath.Dir(exe), binName)
 		if st, err := os.Stat(sibling); err == nil && !st.IsDir() {
 			return sibling, nil
 		}
 	}
-	if p, err := exec.LookPath("mcpmd"); err == nil {
+	if p, err := exec.LookPath(binName); err == nil {
 		return p, nil
 	}
-	return "", errors.New("mcpmd バイナリが見つかりません（mcpm と同じディレクトリまたは PATH に mcpmd を配置してください）")
+	return "", fmt.Errorf("%s バイナリが見つかりません（mcpm と同じディレクトリまたは PATH に %s を配置してください）", binName, binName)
 }
 
 // ensureDaemonRunning は実プロセス (mcpmd) が未起動の場合に別プロセスとしてバックグラウンド起動し、UDS 接続を返す。
@@ -75,7 +79,7 @@ func spawnDetachedDaemon(warm []string) error {
 	cmd.Stdout = nil
 	cmd.Stderr = lf
 	cmd.Stdin = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachDaemonProcess(cmd)
 	return cmd.Start()
 }
 

@@ -40,13 +40,22 @@ jobs:
               rm -rf "dist/${STAGE}"
             done
           done
+          for GOARCH in amd64 arm64; do
+            STAGE="mcpm_${VERSION}_windows_${GOARCH}"
+            mkdir -p "dist/${STAGE}"
+            CGO_ENABLED=0 GOOS=windows GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "dist/${STAGE}/mcpm.exe" ./cmd/mcpm
+            CGO_ENABLED=0 GOOS=windows GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "dist/${STAGE}/mcpmd.exe" ./cmd/mcpmd
+            cp README.md LICENSE "dist/${STAGE}/"
+            (cd dist && zip -rq "${STAGE}.zip" "${STAGE}")
+            rm -rf "dist/${STAGE}"
+          done
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip > SHA256SUMS
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS \
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

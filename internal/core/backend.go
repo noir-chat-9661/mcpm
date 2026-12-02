@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -418,7 +417,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	}
 	cmd.Env = env
 	cmd.Stderr = lf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -1003,7 +1002,7 @@ func (u *MCPUnit) Stop(reason string, toIdle bool) error {
 		_ = stdin.Close()
 	}
 	if pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		signalTerminateProcessGroup(pid)
 	}
 
 	select {
@@ -1013,7 +1012,7 @@ func (u *MCPUnit) Stop(reason string, toIdle bool) error {
 		killPid := bp.pid
 		bp.procMu.Unlock()
 		if killPid > 0 {
-			_ = syscall.Kill(-killPid, syscall.SIGKILL)
+			signalKillProcessGroup(killPid)
 		}
 		<-bp.exited
 	}
@@ -1055,9 +1054,9 @@ func killProcessGroup(pid int) {
 	if pid <= 0 {
 		return
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	signalTerminateProcessGroup(pid)
 	time.AfterFunc(StopGrace, func() {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		signalKillProcessGroup(pid)
 	})
 }
 

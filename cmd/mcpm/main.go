@@ -13,11 +13,9 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -460,15 +458,7 @@ func cmdLogs(a cliArgs) error {
 	if n == "" {
 		n = "100"
 	}
-	tailArgs := []string{"-n", n}
-	if a.flags["f"] == "true" {
-		tailArgs = append(tailArgs, "-f")
-	}
-	tail, err := exec.LookPath("tail")
-	if err != nil {
-		return err
-	}
-	return syscall.Exec(tail, append([]string{"tail"}, append(tailArgs, file)...), os.Environ())
+	return tailLogFile(file, n, a.flags["f"] == "true")
 }
 
 func isTerminal(f *os.File) bool {
