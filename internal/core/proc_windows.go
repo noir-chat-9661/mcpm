@@ -9,23 +9,40 @@ import (
 	"syscall"
 )
 
+const (
+	createNoWindow        = 0x08000000
+	createNewProcessGroup = 0x00000200
+)
+
 func setProcessGroup(cmd *exec.Cmd) {
-	// CREATE_NEW_PROCESS_GROUP (0x00000200) isolates child processes into a new group.
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200}
+	// CREATE_NO_WINDOW prevents flashing a console window on every on-demand MCP launch.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow | createNewProcessGroup,
+	}
+}
+
+func runHiddenTaskkill(args ...string) error {
+	cmd := exec.Command("taskkill", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+	return cmd.Run()
 }
 
 func signalTerminateProcessGroup(pid int) {
 	if pid <= 0 {
 		return
 	}
-	_ = exec.Command("taskkill", "/T", "/PID", strconv.Itoa(pid)).Run()
+	_ = runHiddenTaskkill("/T", "/PID", strconv.Itoa(pid))
 }
 
 func signalKillProcessGroup(pid int) {
 	if pid <= 0 {
 		return
 	}
-	if err := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run(); err != nil {
+	if err := runHiddenTaskkill("/T", "/F", "/PID", strconv.Itoa(pid)); err != nil {
 		if p, perr := os.FindProcess(pid); perr == nil {
 			_ = p.Kill()
 		}
