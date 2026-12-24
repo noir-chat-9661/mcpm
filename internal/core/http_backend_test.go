@@ -49,6 +49,7 @@ func TestStreamableHTTPBackendJSONAndSSE(t *testing.T) {
 	var mu sync.Mutex
 	var seenMethods []string
 	var seenSessions []string
+	var seenProtoVers []string
 	var deleteCalled bool
 	sseMode := false
 
@@ -59,7 +60,7 @@ func TestStreamableHTTPBackendJSONAndSSE(t *testing.T) {
 		}
 		if r.Method == http.MethodDelete {
 			mu.Lock()
-			if r.Header.Get("Mcp-Session-Id") == "sess-123" {
+			if r.Header.Get("Mcp-Session-Id") == "sess-123" && r.Header.Get("MCP-Protocol-Version") == "2025-06-18" {
 				deleteCalled = true
 			}
 			mu.Unlock()
@@ -82,9 +83,15 @@ func TestStreamableHTTPBackendJSONAndSSE(t *testing.T) {
 			return
 		}
 
+		if msg.Method != "initialize" && r.Header.Get("MCP-Protocol-Version") != "2025-06-18" {
+			http.Error(w, "missing MCP-Protocol-Version", http.StatusBadRequest)
+			return
+		}
+
 		mu.Lock()
 		seenMethods = append(seenMethods, msg.Method)
 		seenSessions = append(seenSessions, r.Header.Get("Mcp-Session-Id"))
+		seenProtoVers = append(seenProtoVers, r.Header.Get("MCP-Protocol-Version"))
 		useSSE := sseMode
 		mu.Unlock()
 
@@ -98,7 +105,7 @@ func TestStreamableHTTPBackendJSONAndSSE(t *testing.T) {
 		switch msg.Method {
 		case "initialize":
 			resBytes, _ = MakeRPCResult(msg.ID, map[string]any{
-				"protocolVersion": DefaultProtocolVer,
+				"protocolVersion": "2025-06-18",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "mock-http", "version": "1.0.0"},
 			})
@@ -215,7 +222,184 @@ func TestStreamableHTTPBackendJSONAndSSE(t *testing.T) {
 	if len(seenSessions) < 3 || seenSessions[0] != "" || seenSessions[1] != "sess-123" {
 		t.Fatalf("unexpected session progression: %v (methods=%v)", seenSessions, seenMethods)
 	}
+	if len(seenProtoVers) < 3 || seenProtoVers[0] != "" || seenProtoVers[1] != "2025-06-18" {
+		t.Fatalf("unexpected protocol version progression: %v", seenProtoVers)
+	}
 	if _, err := os.Stat(ServerCachePath("vrcx-0")); err != nil {
 		t.Fatalf("expected cache file to exist: %v", err)
+	}
+}
+
+func TestStreamableHTTPSessionExpirationAndRefreshPreservesCache(t *testing.T) {
+	t.Setenv("MCPM_HOME", t.TempDir())
+	if err := EnsureHomeDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	sessionSeq := 0
+	currentValidSession := ""
+	failToolsList503 := false
+	initCount := 0
+	var initSessionHeaders []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var msg RPCMessage
+		_ = json.Unmarshal(body, &msg)
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if msg.Method == "initialize" {
+			initCount++
+			initSessionHeaders = append(initSessionHeaders, r.Header.Get("Mcp-Session-Id"))
+			sessionSeq++
+			currentValidSession = "sess-" + string(rune('0'+sessionSeq))
+			w.Header().Set("Mcp-Session-Id", currentValidSession)
+			w.Header().Set("Content-Type", "application/json")
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+			})
+			_, _ = w.Write(res)
+			return
+		}
+
+		if r.Header.Get("Mcp-Session-Id") != currentValidSession {
+			http.Error(w, "session expired", http.StatusNotFound)
+			return
+		}
+
+		if msg.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+
+		switch msg.Method {
+		case "tools/list":
+			if failToolsList503 {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"tools": []map[string]any{
+					{"name": "stable_tool", "inputSchema": map[string]any{"type": "object"}},
+				},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "tools/call":
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"content": []map[string]any{{"type": "text", "text": "session=" + currentValidSession}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		}
+	}))
+	defer srv.Close()
+
+	unit := NewMCPUnit("http-resilient", ServerConfig{URL: srv.URL}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Initial cache fetch succeeds
+	c, err := unit.EnsureCache(ctx, false)
+	if err != nil || len(c.Tools) != 1 {
+		t.Fatalf("initial EnsureCache failed: err=%v, c=%+v", err, c)
+	}
+
+	// 2. Temporary 503 during refresh must return error AND preserve existing cache
+	mu.Lock()
+	failToolsList503 = true
+	mu.Unlock()
+	if _, err := unit.EnsureCache(ctx, true); err == nil {
+		t.Fatal("expected EnsureCache refresh to fail on HTTP 503")
+	}
+	cAfter, err := unit.EnsureCache(ctx, false)
+	if err != nil || len(cAfter.Tools) != 1 {
+		t.Fatalf("expected existing cache to be preserved after failed refresh, err=%v, c=%+v", err, cAfter)
+	}
+
+	// 3. Start session, then expire it on server (404) -> unit must re-initialize without old Mcp-Session-Id
+	mu.Lock()
+	failToolsList503 = false
+	mu.Unlock()
+	callReq, _ := json.Marshal(RPCMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"stable_tool","arguments":{}}`),
+	})
+	if _, err := unit.HandleMessage(ctx, callReq); err != nil {
+		t.Fatalf("first call failed: %v", err)
+	}
+
+	// Invalidate upstream session
+	mu.Lock()
+	currentValidSession = "expired-on-server"
+	mu.Unlock()
+
+	respRaw, err := unit.HandleMessage(ctx, callReq)
+	if err != nil {
+		t.Fatalf("call after session expiration failed: %v", err)
+	}
+	var resp RPCMessage
+	if err := json.Unmarshal(respRaw, &resp); err != nil || resp.Error != nil {
+		t.Fatalf("expected re-initialized call to succeed, got err=%v, resp=%s", err, string(respRaw))
+	}
+	if !strings.Contains(string(resp.Result), "session=sess-") {
+		t.Fatalf("unexpected result after re-init: %s", string(resp.Result))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if initCount < 3 {
+		t.Fatalf("expected re-initialize to run, initCount=%d", initCount)
+	}
+	for i, sid := range initSessionHeaders {
+		if sid != "" {
+			t.Fatalf("initialize[%d] unexpectedly sent Mcp-Session-Id=%q", i, sid)
+		}
+	}
+}
+
+func TestStreamableHTTPCrossOriginRedirectRejected(t *testing.T) {
+	t.Setenv("MCPM_HOME", t.TempDir())
+	if err := EnsureHomeDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	leakedHeader := false
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-API-Key") != "" {
+			leakedHeader = true
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusTemporaryRedirect)
+	}))
+	defer originSrv.Close()
+
+	unit := NewMCPUnit("redirect-test", ServerConfig{
+		URL:     originSrv.URL,
+		Headers: map[string]string{"X-API-Key": "super-secret"},
+	}, "", nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := unit.EnsureRunning(ctx, "test redirect", true); err == nil {
+		t.Fatal("expected cross-origin redirect to be rejected")
+	}
+	if leakedHeader {
+		t.Fatal("custom header leaked to cross-origin redirect target")
 	}
 }

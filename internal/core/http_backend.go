@@ -8,10 +8,52 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
+
+var errHTTPSessionExpired = errors.New("MCP HTTP セッションが失効しました")
+
+func effectiveHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && effectiveHost(a) == effectiveHost(b)
+}
+
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+				return fmt.Errorf("クロスオリジンへのリダイレクトは許可されていません: %s -> %s", via[0].URL.Host, req.URL.Host)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+}
 
 func (bp *backendProc) getSessionID() string {
 	bp.sessionMu.Lock()
@@ -27,6 +69,33 @@ func (bp *backendProc) setSessionID(id string) {
 	bp.sessionMu.Lock()
 	bp.sessionID = id
 	bp.sessionMu.Unlock()
+}
+
+func (bp *backendProc) getProtocolVer() string {
+	bp.sessionMu.Lock()
+	defer bp.sessionMu.Unlock()
+	return bp.protocolVer
+}
+
+func (bp *backendProc) setProtocolVer(ver string) {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return
+	}
+	bp.sessionMu.Lock()
+	bp.protocolVer = ver
+	bp.sessionMu.Unlock()
+}
+
+func (bp *backendProc) invalidateHTTPSession(err error) {
+	bp.sessionMu.Lock()
+	bp.sessionID = ""
+	bp.protocolVer = ""
+	bp.sessionMu.Unlock()
+	bp.markExited(err)
+	if bp.unit != nil {
+		bp.unit.onHTTPSessionExpired(bp)
+	}
 }
 
 func (bp *backendProc) logHTTPf(format string, args ...any) {
@@ -49,6 +118,9 @@ func (bp *backendProc) newHTTPRequest(ctx context.Context, method string, body i
 	if sid := bp.getSessionID(); sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
+	if pv := bp.getProtocolVer(); pv != "" {
+		req.Header.Set("MCP-Protocol-Version", pv)
+	}
 	return req, nil
 }
 
@@ -67,6 +139,7 @@ func (bp *backendProc) sendHTTPRaw(line []byte) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 
+	sentSID := bp.getSessionID()
 	resp, err := bp.httpClient.Do(req)
 	if err != nil {
 		bp.logHTTPf("[HTTP POST error] %v", err)
@@ -81,6 +154,11 @@ func (bp *backendProc) sendHTTPRaw(line []byte) error {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		errMsg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 		bp.logHTTPf("[HTTP POST failed] %s", errMsg)
+		if resp.StatusCode == http.StatusNotFound && sentSID != "" {
+			expErr := fmt.Errorf("%w: %s", errHTTPSessionExpired, errMsg)
+			bp.invalidateHTTPSession(expErr)
+			return expErr
+		}
 		return errors.New(errMsg)
 	}
 
@@ -115,6 +193,7 @@ func (bp *backendProc) callHTTP(ctx context.Context, method string, params json.
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 
+	sentSID := bp.getSessionID()
 	resp, err := bp.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -140,6 +219,11 @@ func (bp *backendProc) callHTTP(ctx context.Context, method string, params json.
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		errMsg := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 		bp.logHTTPf("[HTTP %s failed] %s", method, errMsg)
+		if resp.StatusCode == http.StatusNotFound && sentSID != "" {
+			expErr := fmt.Errorf("%w: %s", errHTTPSessionExpired, errMsg)
+			bp.invalidateHTTPSession(expErr)
+			return RPCMessage{}, expErr
+		}
 		return RPCMessage{}, errors.New(errMsg)
 	}
 

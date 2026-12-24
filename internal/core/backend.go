@@ -49,6 +49,7 @@ type backendProc struct {
 	httpClient  *http.Client
 	sessionMu   sync.Mutex
 	sessionID   string
+	protocolVer string
 
 	writeMu   sync.Mutex
 	exited    chan struct{}
@@ -441,7 +442,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 		bp.isHTTP = true
 		bp.httpURL = strings.TrimSpace(cfg.URL)
 		bp.httpHeaders = cfg.Headers
-		bp.httpClient = &http.Client{}
+		bp.httpClient = newHTTPClient()
 		bp.procMu.Unlock()
 		_, _ = fmt.Fprintf(lf, "transport=streamable-http url=%s\n", bp.httpURL)
 	} else {
@@ -539,6 +540,14 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 		return
 	}
 	bp.initRaw = resp.Result
+	var initVer struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(resp.Result, &initVer) == nil && strings.TrimSpace(initVer.ProtocolVersion) != "" {
+		bp.setProtocolVer(initVer.ProtocolVersion)
+	} else {
+		bp.setProtocolVer(DefaultProtocolVer)
+	}
 
 	initNotif, _ := json.Marshal(RPCMessage{
 		JSONRPC: "2.0",
@@ -687,6 +696,12 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 		Tools:            []json.RawMessage{},
 	}
 
+	var initParsed struct {
+		Capabilities map[string]json.RawMessage `json:"capabilities"`
+	}
+	_ = json.Unmarshal(bp.initRaw, &initParsed)
+	_, hasTools := initParsed.Capabilities["tools"]
+
 	var cursor string
 	for range 20 {
 		var params json.RawMessage
@@ -696,15 +711,21 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 			params = json.RawMessage(`{}`)
 		}
 		resp, err := bp.call(ctx, "tools/list", params)
-		if err != nil || resp.Error != nil {
-			break
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if !hasTools && resp.Error.Code == -32601 {
+				break
+			}
+			return nil, fmt.Errorf("tools/list error (%d): %s", resp.Error.Code, resp.Error.Message)
 		}
 		var parsed struct {
 			Tools      []json.RawMessage `json:"tools"`
 			NextCursor string            `json:"nextCursor"`
 		}
 		if err := json.Unmarshal(resp.Result, &parsed); err != nil {
-			break
+			return nil, err
 		}
 		cache.Tools = append(cache.Tools, parsed.Tools...)
 		if parsed.NextCursor == "" {
@@ -712,11 +733,6 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 		}
 		cursor = parsed.NextCursor
 	}
-
-	var initParsed struct {
-		Capabilities map[string]json.RawMessage `json:"capabilities"`
-	}
-	_ = json.Unmarshal(bp.initRaw, &initParsed)
 
 	if _, hasRes := initParsed.Capabilities["resources"]; hasRes {
 		if resp, err := bp.call(ctx, "resources/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
@@ -775,12 +791,19 @@ func (u *MCPUnit) EnsureCache(ctx context.Context, forceRefresh bool) (*ServerCa
 	if forceRefresh || missingCache {
 		c, err := u.fetchMetadataFromProc(ctx, bp)
 		if err != nil {
+			if !wasRunning && u.inFlight == 0 {
+				_ = u.Stop("スキーマ取得失敗", true)
+			}
 			return nil, err
 		}
 		u.mu.Lock()
-		u.cache = c
-		u.mu.Unlock()
-		_ = SaveServerCache(c)
+		if u.cfg.SpecHash() == c.SpecHash {
+			u.cache = c
+			u.mu.Unlock()
+			_ = SaveServerCache(c)
+		} else {
+			u.mu.Unlock()
+		}
 	}
 
 	u.mu.Lock()
@@ -951,6 +974,13 @@ func (u *MCPUnit) handleHeavyRequest(ctx context.Context, msg RPCMessage) ([]byt
 	u.mu.Unlock()
 
 	resp, err := bp.call(ctx, msg.Method, msg.Params)
+	if err != nil && errors.Is(err, errHTTPSessionExpired) {
+		bp, err = u.EnsureRunning(ctx, reason+" (再初期化)", false)
+		if err != nil {
+			return MakeRPCError(msg.ID, -32603, err.Error())
+		}
+		resp, err = bp.call(ctx, msg.Method, msg.Params)
+	}
 	if err != nil {
 		return MakeRPCError(msg.ID, -32603, err.Error())
 	}
@@ -958,6 +988,31 @@ func (u *MCPUnit) handleHeavyRequest(ctx context.Context, msg RPCMessage) ([]byt
 	resp.JSONRPC = "2.0"
 	resp.ID = msg.ID
 	return json.Marshal(resp)
+}
+
+func (u *MCPUnit) onHTTPSessionExpired(bp *backendProc) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.proc != bp {
+		return
+	}
+	u.proc = nil
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	if u.disconnectTimer != nil {
+		u.disconnectTimer.Stop()
+		u.disconnectTimer = nil
+	}
+	if u.status == "running" || u.status == "starting" {
+		u.status = "idle"
+		u.startedAt = time.Time{}
+		u.reason = "セッション失効 (404)"
+	}
+	if u.logger != nil {
+		u.logger.Printf("セッション失効 %s (404): idle へ戻します", u.name)
+	}
 }
 
 func (u *MCPUnit) onProcessExited(bp *backendProc, waitErr error) {
