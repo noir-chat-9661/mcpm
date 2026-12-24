@@ -254,17 +254,41 @@ func runPS(asJSON bool) error {
 	return printUnits(res, asJSON)
 }
 
+func parseHeaderFlag(raw string) (string, string, error) {
+	colonIdx := strings.IndexByte(raw, ':')
+	eqIdx := strings.IndexByte(raw, '=')
+	var k, v string
+	var ok bool
+	switch {
+	case colonIdx > 0 && (eqIdx < 0 || colonIdx < eqIdx):
+		k, v, ok = strings.Cut(raw, ":")
+	case eqIdx > 0:
+		k, v, ok = strings.Cut(raw, "=")
+	}
+	k = strings.TrimSpace(k)
+	v = strings.TrimSpace(v)
+	if !ok || k == "" {
+		return "", "", fmt.Errorf("--header は KEY:VAL または KEY=VAL 形式で指定してください: %s", raw)
+	}
+	return k, v, nil
+}
+
 func cmdAdd(a cliArgs) error {
 	if len(a.positional) == 0 {
-		return errors.New("使い方: mcpm add <名前> [--port <port>] [--idle <5m>] [--cwd <dir>] [--env KEY=VAL] -- <コマンド> [引数...]")
+		return errors.New("使い方: mcpm add <名前> [--port <port>] [--idle <5m>] [--cwd <dir>] [--env KEY=VAL] -- <コマンド> [引数...]\n       mcpm add <名前> --url <URL> [--header KEY:VAL] [--port <port>] [--idle <5m>]")
 	}
 	name := a.positional[0]
 	cmdParts := a.rawAfterDD
 	if len(cmdParts) == 0 && len(a.positional) > 1 {
 		cmdParts = a.positional[1:]
 	}
-	if len(cmdParts) == 0 {
-		return errors.New("実行するコマンドを指定してください（例: `mcpm add my-mcp -- pnpm dlx @modelcontextprotocol/server-everything`）")
+	urlFlag := strings.TrimSpace(a.flags["url"])
+
+	if urlFlag != "" && len(cmdParts) > 0 {
+		return errors.New("--url とコマンドは同時に指定できません")
+	}
+	if urlFlag == "" && len(cmdParts) == 0 {
+		return errors.New("実行するコマンドまたは --url を指定してください（例: `mcpm add my-mcp -- pnpm dlx @modelcontextprotocol/server-everything`）")
 	}
 
 	cfg, err := core.LoadConfig()
@@ -273,10 +297,30 @@ func cmdAdd(a cliArgs) error {
 	}
 
 	sc := core.ServerConfig{
-		Command:     cmdParts[0],
-		Args:        cmdParts[1:],
 		IdleTimeout: a.flags["idle"],
 		Cwd:         a.flags["cwd"],
+	}
+	if urlFlag != "" {
+		sc.URL = urlFlag
+		if headers := a.multiFlags["header"]; len(headers) > 0 {
+			sc.Headers = map[string]string{}
+			for _, h := range headers {
+				k, v, err := parseHeaderFlag(h)
+				if err != nil {
+					return err
+				}
+				sc.Headers[k] = v
+			}
+		}
+	} else {
+		sc.Command = cmdParts[0]
+		sc.Args = cmdParts[1:]
+		if len(a.multiFlags["header"]) > 0 {
+			return errors.New("--header は --url と併用してください")
+		}
+	}
+	if err := sc.Validate(); err != nil {
+		return err
 	}
 	if pStr := a.flags["port"]; pStr != "" {
 		port, err := strconv.Atoi(pStr)
@@ -369,7 +413,7 @@ func cmdImport(a cliArgs) error {
 	basePort, _ := strconv.Atoi(a.flags["base-port"])
 	count := 0
 	for name, sc := range servers {
-		if sc.Command == "" {
+		if !sc.IsValid() {
 			continue
 		}
 		if basePort > 0 && sc.Port == 0 {
@@ -568,6 +612,7 @@ mcpm 自体は操作・ブリッジ用のクライアント（叩き台）であ
   mcpm restart <name> [--reason <理由>] MCP プロセスを再起動する
   mcpm refresh [<name>]                 tools/list 等のスキーマキャッシュを更新し kill する
   mcpm add <name> [--port <N>] [--idle <5m>] [--cwd <dir>] [--env K=V] -- <cmd> [args...]
+  mcpm add <name> --url <URL> [--header K:V] [--port <N>] [--idle <5m>]
                                         MCP サーバーを登録する
   mcpm remove <name>                    MCP サーバーの登録を削除する
   mcpm import <json-file> [--base-port <N>]

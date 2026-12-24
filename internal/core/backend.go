@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,7 @@ type startResult struct {
 }
 
 type backendProc struct {
+	unit       *MCPUnit
 	procMu     sync.Mutex
 	cmd        *exec.Cmd
 	pid        int
@@ -40,6 +42,13 @@ type backendProc struct {
 	stopping   bool
 	cancelInit context.CancelFunc
 	specHash   string
+
+	isHTTP      bool
+	httpURL     string
+	httpHeaders map[string]string
+	httpClient  *http.Client
+	sessionMu   sync.Mutex
+	sessionID   string
 
 	writeMu   sync.Mutex
 	exited    chan struct{}
@@ -90,6 +99,14 @@ func (bp *backendProc) markExited(err error) {
 }
 
 func (bp *backendProc) sendRaw(line []byte) error {
+	if bp.isHTTP {
+		select {
+		case <-bp.exited:
+			return errors.New("MCP セッションは既に終了しています")
+		default:
+		}
+		return bp.sendHTTPRaw(line)
+	}
 	bp.writeMu.Lock()
 	defer bp.writeMu.Unlock()
 	select {
@@ -110,6 +127,9 @@ func (bp *backendProc) sendRaw(line []byte) error {
 }
 
 func (bp *backendProc) call(ctx context.Context, method string, params json.RawMessage) (RPCMessage, error) {
+	if bp.isHTTP {
+		return bp.callHTTP(ctx, method, params)
+	}
 	seqID := bp.seq.Add(1)
 	ch := make(chan RPCMessage, 1)
 
@@ -344,6 +364,7 @@ func (u *MCPUnit) EnsureRunning(ctx context.Context, reason string, manual bool)
 	initCtx, cancelInit := context.WithTimeout(context.Background(), ReadyTimeout)
 	res := &startResult{done: make(chan struct{})}
 	bp := &backendProc{
+		unit:       u,
 		exited:     make(chan struct{}),
 		pending:    map[uint64]chan RPCMessage{},
 		readyRes:   res,
@@ -407,66 +428,93 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	bp.procMu.Unlock()
 	_, _ = fmt.Fprintf(lf, "\n=== mcpm: %s start (%s) ===\n", u.name, time.Now().Format(time.RFC3339))
 
-	cmd := exec.Command(cfg.Command, cfg.Args...)
-	if cfg.Cwd != "" {
-		cmd.Dir = cfg.Cwd
-	}
-	env := os.Environ()
-	for k, v := range cfg.Env {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
-	cmd.Stderr = lf
-	setProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		bp.markExited(err)
-		u.markFailed(bp, err.Error())
-		finish(err)
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		bp.markExited(err)
-		u.markFailed(bp, err.Error())
-		finish(err)
-		return
-	}
-
-	bp.procMu.Lock()
-	if bp.stopping {
+	var pid int
+	if cfg.IsHTTP() {
+		bp.procMu.Lock()
+		if bp.stopping {
+			bp.procMu.Unlock()
+			stopErr := errors.New("起動中に停止されました")
+			bp.markExited(stopErr)
+			finish(stopErr)
+			return
+		}
+		bp.isHTTP = true
+		bp.httpURL = strings.TrimSpace(cfg.URL)
+		bp.httpHeaders = cfg.Headers
+		bp.httpClient = &http.Client{}
 		bp.procMu.Unlock()
-		_ = stdin.Close()
-		_ = stdout.Close()
-		stopErr := errors.New("起動中に停止されました")
-		bp.markExited(stopErr)
-		finish(stopErr)
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		bp.procMu.Unlock()
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_, _ = fmt.Fprintf(lf, "[ERROR] failed to start command %q: %v\n", cfg.Command, err)
-		bp.markExited(err)
-		u.markFailed(bp, err.Error())
-		finish(fmt.Errorf("%s の起動に失敗しました: %w", u.name, err))
-		return
-	}
-	bp.cmd = cmd
-	bp.stdin = stdin
-	bp.pid = cmd.Process.Pid
-	pid := bp.pid
-	bp.procMu.Unlock()
+		_, _ = fmt.Fprintf(lf, "transport=streamable-http url=%s\n", bp.httpURL)
+	} else {
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		if cfg.Cwd != "" {
+			cmd.Dir = cfg.Cwd
+		}
+		env := os.Environ()
+		for k, v := range cfg.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+		cmd.Stderr = lf
+		setProcessGroup(cmd)
 
-	go u.readStdout(bp, stdout)
-	go func() {
-		waitErr := cmd.Wait()
-		bp.markExited(waitErr)
-		u.onProcessExited(bp, waitErr)
-	}()
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			bp.markExited(err)
+			u.markFailed(bp, err.Error())
+			finish(err)
+			return
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			bp.markExited(err)
+			u.markFailed(bp, err.Error())
+			finish(err)
+			return
+		}
+
+		bp.procMu.Lock()
+		if bp.stopping {
+			bp.procMu.Unlock()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			stopErr := errors.New("起動中に停止されました")
+			bp.markExited(stopErr)
+			finish(stopErr)
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			bp.procMu.Unlock()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_, _ = fmt.Fprintf(lf, "[ERROR] failed to start command %q: %v\n", cfg.Command, err)
+			bp.markExited(err)
+			u.markFailed(bp, err.Error())
+			finish(fmt.Errorf("%s の起動に失敗しました: %w", u.name, err))
+			return
+		}
+		bp.cmd = cmd
+		bp.stdin = stdin
+		bp.pid = cmd.Process.Pid
+		pid = bp.pid
+		bp.procMu.Unlock()
+
+		go u.readStdout(bp, stdout)
+		go func() {
+			waitErr := cmd.Wait()
+			bp.markExited(waitErr)
+			u.onProcessExited(bp, waitErr)
+		}()
+	}
+
+	abortStart := func(err error) {
+		if bp.isHTTP {
+			bp.closeHTTPSession()
+			bp.markExited(err)
+		} else {
+			killProcessGroup(pid)
+		}
+	}
 
 	initParams, _ := json.Marshal(map[string]any{
 		"protocolVersion": DefaultProtocolVer,
@@ -478,14 +526,14 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	})
 	resp, err := bp.call(initCtx, "initialize", initParams)
 	if err != nil {
-		killProcessGroup(pid)
+		abortStart(err)
 		u.markFailed(bp, err.Error())
 		finish(fmt.Errorf("%s の initialize に失敗しました: %w", u.name, err))
 		return
 	}
 	if resp.Error != nil {
-		killProcessGroup(pid)
 		errMsg := fmt.Sprintf("initialize error (%d): %s", resp.Error.Code, resp.Error.Message)
+		abortStart(errors.New(errMsg))
 		u.markFailed(bp, errMsg)
 		finish(errors.New(errMsg))
 		return
@@ -497,7 +545,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 		Method:  "notifications/initialized",
 	})
 	if err := bp.sendRaw(initNotif); err != nil {
-		killProcessGroup(pid)
+		abortStart(err)
 		u.markFailed(bp, err.Error())
 		finish(err)
 		return
@@ -525,7 +573,11 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 		u.lastUsedAt = time.Now()
 		u.resetIdleTimerLocked()
 		if u.logger != nil {
-			u.logger.Printf("準備完了 %s（PID %d, %s）", u.name, pid, time.Since(u.startedAt).Round(10*time.Millisecond))
+			if bp.isHTTP {
+				u.logger.Printf("準備完了 %s（HTTP, %s）", u.name, time.Since(u.startedAt).Round(10*time.Millisecond))
+			} else {
+				u.logger.Printf("準備完了 %s（PID %d, %s）", u.name, pid, time.Since(u.startedAt).Round(10*time.Millisecond))
+			}
 		}
 	}
 	u.mu.Unlock()
@@ -998,23 +1050,28 @@ func (u *MCPUnit) Stop(reason string, toIdle bool) error {
 	u.mu.Unlock()
 
 	stdin, pid := bp.requestStop()
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if pid > 0 {
-		signalTerminateProcessGroup(pid)
-	}
-
-	select {
-	case <-bp.exited:
-	case <-time.After(StopGrace):
-		bp.procMu.Lock()
-		killPid := bp.pid
-		bp.procMu.Unlock()
-		if killPid > 0 {
-			signalKillProcessGroup(killPid)
+	if bp.isHTTP {
+		bp.closeHTTPSession()
+		bp.markExited(nil)
+	} else {
+		if stdin != nil {
+			_ = stdin.Close()
 		}
-		<-bp.exited
+		if pid > 0 {
+			signalTerminateProcessGroup(pid)
+		}
+
+		select {
+		case <-bp.exited:
+		case <-time.After(StopGrace):
+			bp.procMu.Lock()
+			killPid := bp.pid
+			bp.procMu.Unlock()
+			if killPid > 0 {
+				signalKillProcessGroup(killPid)
+			}
+			<-bp.exited
+		}
 	}
 
 	u.mu.Lock()
@@ -1106,7 +1163,9 @@ func (u *MCPUnit) Snapshot() UnitStatus {
 		idleStr = d.String()
 	}
 	cmdStr := u.cfg.Command
-	if len(u.cfg.Args) > 0 {
+	if u.cfg.IsHTTP() {
+		cmdStr = u.cfg.URL
+	} else if len(u.cfg.Args) > 0 {
 		cmdStr += " " + strings.Join(u.cfg.Args, " ")
 	}
 	return UnitStatus{

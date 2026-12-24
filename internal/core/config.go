@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,14 +28,42 @@ type Config struct {
 
 // ServerConfig は管理対象の 1 つの MCP サーバー設定。
 type ServerConfig struct {
-	Command           string            `json:"command"`
+	Command           string            `json:"command,omitempty"`
 	Args              []string          `json:"args,omitempty"`
 	Env               map[string]string `json:"env,omitempty"`
 	Cwd               string            `json:"cwd,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
 	Port              int               `json:"port,omitempty"`
 	IdleTimeout       string            `json:"idleTimeout,omitempty"`
 	CloseOnDisconnect *bool             `json:"closeOnDisconnect,omitempty"`
 	Disabled          bool              `json:"disabled,omitempty"`
+}
+
+func (s ServerConfig) IsHTTP() bool {
+	return strings.TrimSpace(s.URL) != ""
+}
+
+func (s ServerConfig) IsValid() bool {
+	return s.Validate() == nil
+}
+
+func (s ServerConfig) Validate() error {
+	hasCmd := strings.TrimSpace(s.Command) != ""
+	hasURL := strings.TrimSpace(s.URL) != ""
+	if !hasCmd && !hasURL {
+		return errors.New("command または url のいずれかを指定してください")
+	}
+	if hasCmd && hasURL {
+		return errors.New("command と url は同時に指定できません")
+	}
+	if hasURL {
+		u, err := url.Parse(strings.TrimSpace(s.URL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("不正な URL です: %s", s.URL)
+		}
+	}
+	return nil
 }
 
 func (s ServerConfig) EffectiveIdleTimeout(global string) time.Duration {
@@ -62,19 +91,23 @@ func (s ServerConfig) ShouldCloseOnDisconnect() bool {
 	return *s.CloseOnDisconnect
 }
 
-// SpecHash はスキーマやプロセス実体に影響する設定（Command, Args, Env, Cwd）のハッシュ値を返す。
+// SpecHash はスキーマやプロセス実体に影響する設定（Command, Args, Env, Cwd, URL, Headers）のハッシュ値を返す。
 func (s ServerConfig) SpecHash() string {
 	type spec struct {
-		Command string            `json:"command"`
+		Command string            `json:"command,omitempty"`
 		Args    []string          `json:"args,omitempty"`
 		Env     map[string]string `json:"env,omitempty"`
 		Cwd     string            `json:"cwd,omitempty"`
+		URL     string            `json:"url,omitempty"`
+		Headers map[string]string `json:"headers,omitempty"`
 	}
 	b, _ := json.Marshal(spec{
 		Command: s.Command,
 		Args:    s.Args,
 		Env:     s.Env,
 		Cwd:     s.Cwd,
+		URL:     s.URL,
+		Headers: s.Headers,
 	})
 	sum := sha256.Sum256(b)
 	return fmt.Sprintf("%x", sum[:16])
