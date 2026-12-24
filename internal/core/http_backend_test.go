@@ -403,3 +403,153 @@ func TestStreamableHTTPCrossOriginRedirectRejected(t *testing.T) {
 		t.Fatal("custom header leaked to cross-origin redirect target")
 	}
 }
+
+func TestStreamableHTTPEnsureRunningFailsWhenInitToolsList404(t *testing.T) {
+	t.Setenv("MCPM_HOME", t.TempDir())
+	if err := EnsureHomeDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var msg RPCMessage
+		_ = json.Unmarshal(body, &msg)
+
+		switch msg.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sess-expired-immediately")
+			w.Header().Set("Content-Type", "application/json")
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+			})
+			_, _ = w.Write(res)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			http.Error(w, "session expired", http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	unit := NewMCPUnit("init-404", ServerConfig{URL: srv.URL}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := unit.EnsureRunning(ctx, "test up", true); err == nil {
+		t.Fatal("expected EnsureRunning to fail when initial tools/list returns 404")
+	}
+	if st := unit.Snapshot().Status; st == "running" {
+		t.Fatalf("unit must not be running after 404 in spawnAndInit, got %s", st)
+	}
+}
+
+func TestStreamableHTTPRefreshPreservesResourcesAndPromptsOn503(t *testing.T) {
+	t.Setenv("MCPM_HOME", t.TempDir())
+	if err := EnsureHomeDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	failResources := false
+	failPrompts := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var msg RPCMessage
+		_ = json.Unmarshal(body, &msg)
+
+		mu.Lock()
+		fRes := failResources
+		fPrm := failPrompts
+		mu.Unlock()
+
+		if msg.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+
+		w.Header().Set("Mcp-Session-Id", "sess-res")
+		switch msg.Method {
+		case "initialize":
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities": map[string]any{
+					"tools":     map[string]any{},
+					"resources": map[string]any{},
+					"prompts":   map[string]any{},
+				},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "tools/list":
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"tools": []map[string]any{{"name": "t1", "inputSchema": map[string]any{"type": "object"}}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "resources/list":
+			if fRes {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"resources": []map[string]any{{"uri": "file:///a", "name": "a"}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "resources/templates/list":
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"resourceTemplates": []map[string]any{{"uriTemplate": "file:///{name}", "name": "tmpl"}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "prompts/list":
+			if fPrm {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"prompts": []map[string]any{{"name": "p1"}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		}
+	}))
+	defer srv.Close()
+
+	unit := NewMCPUnit("res-prompts", ServerConfig{URL: srv.URL}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	c, err := unit.EnsureCache(ctx, false)
+	if err != nil || len(c.Resources) != 1 || len(c.ResourceTemplates) != 1 || len(c.Prompts) != 1 {
+		t.Fatalf("initial EnsureCache failed: err=%v, c=%+v", err, c)
+	}
+
+	mu.Lock()
+	failResources = true
+	mu.Unlock()
+	if _, err := unit.EnsureCache(ctx, true); err == nil {
+		t.Fatal("expected EnsureCache refresh to fail when resources/list returns 503")
+	}
+
+	mu.Lock()
+	failResources = false
+	failPrompts = true
+	mu.Unlock()
+	if _, err := unit.EnsureCache(ctx, true); err == nil {
+		t.Fatal("expected EnsureCache refresh to fail when prompts/list returns 503")
+	}
+
+	cAfter, err := unit.EnsureCache(ctx, false)
+	if err != nil || len(cAfter.Resources) != 1 || len(cAfter.ResourceTemplates) != 1 || len(cAfter.Prompts) != 1 {
+		t.Fatalf("expected resources and prompts cache to be preserved, err=%v, c=%+v", err, cAfter)
+	}
+}

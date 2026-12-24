@@ -563,6 +563,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	u.mu.Lock()
 	needCache := u.cache == nil || u.cache.SpecHash != bp.specHash
 	u.mu.Unlock()
+	var fetchErr error
 	if needCache {
 		if c, err := u.fetchMetadataFromProc(initCtx, bp); err == nil {
 			u.mu.Lock()
@@ -573,19 +574,27 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 			} else {
 				u.mu.Unlock()
 			}
+		} else {
+			fetchErr = err
 		}
 	}
 
+	becameRunning := false
 	u.mu.Lock()
 	if u.proc == bp && u.status == "starting" && !bp.isStopping() {
-		u.status = "running"
-		u.lastUsedAt = time.Now()
-		u.resetIdleTimerLocked()
-		if u.logger != nil {
-			if bp.isHTTP {
-				u.logger.Printf("準備完了 %s（HTTP, %s）", u.name, time.Since(u.startedAt).Round(10*time.Millisecond))
-			} else {
-				u.logger.Printf("準備完了 %s（PID %d, %s）", u.name, pid, time.Since(u.startedAt).Round(10*time.Millisecond))
+		select {
+		case <-bp.exited:
+		default:
+			u.status = "running"
+			u.lastUsedAt = time.Now()
+			u.resetIdleTimerLocked()
+			becameRunning = true
+			if u.logger != nil {
+				if bp.isHTTP {
+					u.logger.Printf("準備完了 %s（HTTP, %s）", u.name, time.Since(u.startedAt).Round(10*time.Millisecond))
+				} else {
+					u.logger.Printf("準備完了 %s（PID %d, %s）", u.name, pid, time.Since(u.startedAt).Round(10*time.Millisecond))
+				}
 			}
 		}
 	}
@@ -593,6 +602,14 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 
 	if bp.isStopping() {
 		finish(errors.New("起動中に停止されました"))
+		return
+	}
+	if !becameRunning {
+		if fetchErr != nil {
+			finish(fetchErr)
+		} else {
+			finish(errors.New("起動中にセッションが終了しました"))
+		}
 		return
 	}
 	finish(nil)
@@ -735,36 +752,68 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 	}
 
 	if _, hasRes := initParsed.Capabilities["resources"]; hasRes {
-		if resp, err := bp.call(ctx, "resources/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
+		resp, err := bp.call(ctx, "resources/list", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if resp.Error.Code != -32601 {
+				return nil, fmt.Errorf("resources/list error (%d): %s", resp.Error.Code, resp.Error.Message)
+			}
+		} else {
 			var parsed struct {
 				Resources []json.RawMessage `json:"resources"`
 			}
-			if json.Unmarshal(resp.Result, &parsed) == nil {
-				cache.Resources = parsed.Resources
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				return nil, err
 			}
+			cache.Resources = parsed.Resources
 		}
-		if resp, err := bp.call(ctx, "resources/templates/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
+
+		resp, err = bp.call(ctx, "resources/templates/list", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if resp.Error.Code != -32601 {
+				return nil, fmt.Errorf("resources/templates/list error (%d): %s", resp.Error.Code, resp.Error.Message)
+			}
+		} else {
 			var parsed struct {
 				ResourceTemplates []json.RawMessage `json:"resourceTemplates"`
 			}
-			if json.Unmarshal(resp.Result, &parsed) == nil {
-				cache.ResourceTemplates = parsed.ResourceTemplates
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				return nil, err
 			}
+			cache.ResourceTemplates = parsed.ResourceTemplates
 		}
 	}
 
 	if _, hasPrompts := initParsed.Capabilities["prompts"]; hasPrompts {
-		if resp, err := bp.call(ctx, "prompts/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
+		resp, err := bp.call(ctx, "prompts/list", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if resp.Error.Code != -32601 {
+				return nil, fmt.Errorf("prompts/list error (%d): %s", resp.Error.Code, resp.Error.Message)
+			}
+		} else {
 			var parsed struct {
 				Prompts []json.RawMessage `json:"prompts"`
 			}
-			if json.Unmarshal(resp.Result, &parsed) == nil {
-				cache.Prompts = parsed.Prompts
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				return nil, err
 			}
+			cache.Prompts = parsed.Prompts
 		}
 	}
 
 	return cache, nil
+}
+
+func (u *MCPUnit) stopIfIdleSession(target *backendProc, reason string) {
+	_ = u.stopInternal(reason, true, target, true)
 }
 
 func (u *MCPUnit) EnsureCache(ctx context.Context, forceRefresh bool) (*ServerCache, error) {
@@ -791,8 +840,8 @@ func (u *MCPUnit) EnsureCache(ctx context.Context, forceRefresh bool) (*ServerCa
 	if forceRefresh || missingCache {
 		c, err := u.fetchMetadataFromProc(ctx, bp)
 		if err != nil {
-			if !wasRunning && u.inFlight == 0 {
-				_ = u.Stop("スキーマ取得失敗", true)
+			if !wasRunning {
+				u.stopIfIdleSession(bp, "スキーマ取得失敗")
 			}
 			return nil, err
 		}
@@ -808,11 +857,10 @@ func (u *MCPUnit) EnsureCache(ctx context.Context, forceRefresh bool) (*ServerCa
 
 	u.mu.Lock()
 	c := u.cache
-	shouldKill := !wasRunning && u.inFlight == 0
 	u.mu.Unlock()
 
-	if shouldKill {
-		_ = u.Stop("スキーマ取得完了 (自動kill)", true)
+	if !wasRunning {
+		u.stopIfIdleSession(bp, "スキーマ取得完了 (自動kill)")
 	}
 
 	if c == nil {
@@ -1074,10 +1122,23 @@ func (u *MCPUnit) markFailed(bp *backendProc, reason string) {
 }
 
 func (u *MCPUnit) Stop(reason string, toIdle bool) error {
+	return u.stopInternal(reason, toIdle, nil, false)
+}
+
+func (u *MCPUnit) stopInternal(reason string, toIdle bool, expectedProc *backendProc, onlyIfIdle bool) error {
 	u.actMu.Lock()
 	defer u.actMu.Unlock()
 
 	u.mu.Lock()
+	bp := u.proc
+	if expectedProc != nil && bp != expectedProc {
+		u.mu.Unlock()
+		return nil
+	}
+	if onlyIfIdle && (u.inFlight != 0 || u.activeClients != 0 || (u.status != "running" && u.status != "starting")) {
+		u.mu.Unlock()
+		return nil
+	}
 	if u.idleTimer != nil {
 		u.idleTimer.Stop()
 		u.idleTimer = nil
@@ -1086,7 +1147,6 @@ func (u *MCPUnit) Stop(reason string, toIdle bool) error {
 		u.disconnectTimer.Stop()
 		u.disconnectTimer = nil
 	}
-	bp := u.proc
 	if bp == nil || (u.status != "running" && u.status != "starting") {
 		if toIdle {
 			u.status = "idle"
