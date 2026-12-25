@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +33,7 @@ type startResult struct {
 }
 
 type backendProc struct {
+	unit       *MCPUnit
 	procMu     sync.Mutex
 	cmd        *exec.Cmd
 	pid        int
@@ -40,6 +42,16 @@ type backendProc struct {
 	stopping   bool
 	cancelInit context.CancelFunc
 	specHash   string
+
+	isHTTP      bool
+	httpURL     string
+	httpHeaders map[string]string
+	httpClient  *http.Client
+	httpCtx     context.Context
+	httpCancel  context.CancelFunc
+	sessionMu   sync.Mutex
+	sessionID   string
+	protocolVer string
 
 	writeMu   sync.Mutex
 	exited    chan struct{}
@@ -71,6 +83,7 @@ func (bp *backendProc) isStopping() bool {
 
 func (bp *backendProc) markExited(err error) {
 	bp.closeOnce.Do(func() {
+		bp.cancelHTTPRequests()
 		bp.exitErr = err
 		close(bp.exited)
 		bp.pendMu.Lock()
@@ -90,6 +103,14 @@ func (bp *backendProc) markExited(err error) {
 }
 
 func (bp *backendProc) sendRaw(line []byte) error {
+	if bp.isHTTP {
+		select {
+		case <-bp.exited:
+			return errors.New("MCP セッションは既に終了しています")
+		default:
+		}
+		return bp.sendHTTPRaw(line)
+	}
 	bp.writeMu.Lock()
 	defer bp.writeMu.Unlock()
 	select {
@@ -110,6 +131,9 @@ func (bp *backendProc) sendRaw(line []byte) error {
 }
 
 func (bp *backendProc) call(ctx context.Context, method string, params json.RawMessage) (RPCMessage, error) {
+	if bp.isHTTP {
+		return bp.callHTTP(ctx, method, params)
+	}
 	seqID := bp.seq.Add(1)
 	ch := make(chan RPCMessage, 1)
 
@@ -344,6 +368,7 @@ func (u *MCPUnit) EnsureRunning(ctx context.Context, reason string, manual bool)
 	initCtx, cancelInit := context.WithTimeout(context.Background(), ReadyTimeout)
 	res := &startResult{done: make(chan struct{})}
 	bp := &backendProc{
+		unit:       u,
 		exited:     make(chan struct{}),
 		pending:    map[uint64]chan RPCMessage{},
 		readyRes:   res,
@@ -407,66 +432,95 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	bp.procMu.Unlock()
 	_, _ = fmt.Fprintf(lf, "\n=== mcpm: %s start (%s) ===\n", u.name, time.Now().Format(time.RFC3339))
 
-	cmd := exec.Command(cfg.Command, cfg.Args...)
-	if cfg.Cwd != "" {
-		cmd.Dir = cfg.Cwd
-	}
-	env := os.Environ()
-	for k, v := range cfg.Env {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
-	cmd.Stderr = lf
-	setProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		bp.markExited(err)
-		u.markFailed(bp, err.Error())
-		finish(err)
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		bp.markExited(err)
-		u.markFailed(bp, err.Error())
-		finish(err)
-		return
-	}
-
-	bp.procMu.Lock()
-	if bp.stopping {
+	var pid int
+	if cfg.IsHTTP() {
+		bp.procMu.Lock()
+		if bp.stopping {
+			bp.procMu.Unlock()
+			stopErr := errors.New("起動中に停止されました")
+			bp.markExited(stopErr)
+			finish(stopErr)
+			return
+		}
+		bp.isHTTP = true
+		bp.httpURL = strings.TrimSpace(cfg.URL)
+		bp.httpHeaders = cfg.Headers
+		bp.httpClient = newHTTPClient()
+		bp.httpCtx, bp.httpCancel = context.WithCancel(context.Background())
 		bp.procMu.Unlock()
-		_ = stdin.Close()
-		_ = stdout.Close()
-		stopErr := errors.New("起動中に停止されました")
-		bp.markExited(stopErr)
-		finish(stopErr)
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		bp.procMu.Unlock()
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_, _ = fmt.Fprintf(lf, "[ERROR] failed to start command %q: %v\n", cfg.Command, err)
-		bp.markExited(err)
-		u.markFailed(bp, err.Error())
-		finish(fmt.Errorf("%s の起動に失敗しました: %w", u.name, err))
-		return
-	}
-	bp.cmd = cmd
-	bp.stdin = stdin
-	bp.pid = cmd.Process.Pid
-	pid := bp.pid
-	bp.procMu.Unlock()
+		_, _ = fmt.Fprintf(lf, "transport=streamable-http url=%s\n", bp.httpURL)
+	} else {
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		if cfg.Cwd != "" {
+			cmd.Dir = cfg.Cwd
+		}
+		env := os.Environ()
+		for k, v := range cfg.Env {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+		cmd.Stderr = lf
+		setProcessGroup(cmd)
 
-	go u.readStdout(bp, stdout)
-	go func() {
-		waitErr := cmd.Wait()
-		bp.markExited(waitErr)
-		u.onProcessExited(bp, waitErr)
-	}()
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			bp.markExited(err)
+			u.markFailed(bp, err.Error())
+			finish(err)
+			return
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			bp.markExited(err)
+			u.markFailed(bp, err.Error())
+			finish(err)
+			return
+		}
+
+		bp.procMu.Lock()
+		if bp.stopping {
+			bp.procMu.Unlock()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			stopErr := errors.New("起動中に停止されました")
+			bp.markExited(stopErr)
+			finish(stopErr)
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			bp.procMu.Unlock()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_, _ = fmt.Fprintf(lf, "[ERROR] failed to start command %q: %v\n", cfg.Command, err)
+			bp.markExited(err)
+			u.markFailed(bp, err.Error())
+			finish(fmt.Errorf("%s の起動に失敗しました: %w", u.name, err))
+			return
+		}
+		bp.cmd = cmd
+		bp.stdin = stdin
+		bp.pid = cmd.Process.Pid
+		pid = bp.pid
+		bp.procMu.Unlock()
+
+		go u.readStdout(bp, stdout)
+		go func() {
+			waitErr := cmd.Wait()
+			bp.markExited(waitErr)
+			u.onProcessExited(bp, waitErr)
+		}()
+	}
+
+	abortStart := func(err error) {
+		if bp.isHTTP {
+			bp.cancelHTTPRequests()
+			bp.closeHTTPSession()
+			bp.markExited(err)
+		} else {
+			killProcessGroup(pid)
+		}
+	}
 
 	initParams, _ := json.Marshal(map[string]any{
 		"protocolVersion": DefaultProtocolVer,
@@ -478,26 +532,34 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	})
 	resp, err := bp.call(initCtx, "initialize", initParams)
 	if err != nil {
-		killProcessGroup(pid)
+		abortStart(err)
 		u.markFailed(bp, err.Error())
 		finish(fmt.Errorf("%s の initialize に失敗しました: %w", u.name, err))
 		return
 	}
 	if resp.Error != nil {
-		killProcessGroup(pid)
 		errMsg := fmt.Sprintf("initialize error (%d): %s", resp.Error.Code, resp.Error.Message)
+		abortStart(errors.New(errMsg))
 		u.markFailed(bp, errMsg)
 		finish(errors.New(errMsg))
 		return
 	}
 	bp.initRaw = resp.Result
+	var initVer struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if json.Unmarshal(resp.Result, &initVer) == nil && strings.TrimSpace(initVer.ProtocolVersion) != "" {
+		bp.setProtocolVer(initVer.ProtocolVersion)
+	} else {
+		bp.setProtocolVer(DefaultProtocolVer)
+	}
 
 	initNotif, _ := json.Marshal(RPCMessage{
 		JSONRPC: "2.0",
 		Method:  "notifications/initialized",
 	})
 	if err := bp.sendRaw(initNotif); err != nil {
-		killProcessGroup(pid)
+		abortStart(err)
 		u.markFailed(bp, err.Error())
 		finish(err)
 		return
@@ -506,6 +568,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 	u.mu.Lock()
 	needCache := u.cache == nil || u.cache.SpecHash != bp.specHash
 	u.mu.Unlock()
+	var fetchErr error
 	if needCache {
 		if c, err := u.fetchMetadataFromProc(initCtx, bp); err == nil {
 			u.mu.Lock()
@@ -516,22 +579,42 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 			} else {
 				u.mu.Unlock()
 			}
+		} else {
+			fetchErr = err
 		}
 	}
 
+	becameRunning := false
 	u.mu.Lock()
 	if u.proc == bp && u.status == "starting" && !bp.isStopping() {
-		u.status = "running"
-		u.lastUsedAt = time.Now()
-		u.resetIdleTimerLocked()
-		if u.logger != nil {
-			u.logger.Printf("準備完了 %s（PID %d, %s）", u.name, pid, time.Since(u.startedAt).Round(10*time.Millisecond))
+		select {
+		case <-bp.exited:
+		default:
+			u.status = "running"
+			u.lastUsedAt = time.Now()
+			u.resetIdleTimerLocked()
+			becameRunning = true
+			if u.logger != nil {
+				if bp.isHTTP {
+					u.logger.Printf("準備完了 %s（HTTP, %s）", u.name, time.Since(u.startedAt).Round(10*time.Millisecond))
+				} else {
+					u.logger.Printf("準備完了 %s（PID %d, %s）", u.name, pid, time.Since(u.startedAt).Round(10*time.Millisecond))
+				}
+			}
 		}
 	}
 	u.mu.Unlock()
 
 	if bp.isStopping() {
 		finish(errors.New("起動中に停止されました"))
+		return
+	}
+	if !becameRunning {
+		if fetchErr != nil {
+			finish(fetchErr)
+		} else {
+			finish(errors.New("起動中にセッションが終了しました"))
+		}
 		return
 	}
 	finish(nil)
@@ -635,6 +718,12 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 		Tools:            []json.RawMessage{},
 	}
 
+	var initParsed struct {
+		Capabilities map[string]json.RawMessage `json:"capabilities"`
+	}
+	_ = json.Unmarshal(bp.initRaw, &initParsed)
+	_, hasTools := initParsed.Capabilities["tools"]
+
 	var cursor string
 	for range 20 {
 		var params json.RawMessage
@@ -644,15 +733,21 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 			params = json.RawMessage(`{}`)
 		}
 		resp, err := bp.call(ctx, "tools/list", params)
-		if err != nil || resp.Error != nil {
-			break
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if !hasTools && resp.Error.Code == -32601 {
+				break
+			}
+			return nil, fmt.Errorf("tools/list error (%d): %s", resp.Error.Code, resp.Error.Message)
 		}
 		var parsed struct {
 			Tools      []json.RawMessage `json:"tools"`
 			NextCursor string            `json:"nextCursor"`
 		}
 		if err := json.Unmarshal(resp.Result, &parsed); err != nil {
-			break
+			return nil, err
 		}
 		cache.Tools = append(cache.Tools, parsed.Tools...)
 		if parsed.NextCursor == "" {
@@ -661,42 +756,69 @@ func (u *MCPUnit) fetchMetadataFromProc(ctx context.Context, bp *backendProc) (*
 		cursor = parsed.NextCursor
 	}
 
-	var initParsed struct {
-		Capabilities map[string]json.RawMessage `json:"capabilities"`
-	}
-	_ = json.Unmarshal(bp.initRaw, &initParsed)
-
 	if _, hasRes := initParsed.Capabilities["resources"]; hasRes {
-		if resp, err := bp.call(ctx, "resources/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
+		resp, err := bp.call(ctx, "resources/list", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if resp.Error.Code != -32601 {
+				return nil, fmt.Errorf("resources/list error (%d): %s", resp.Error.Code, resp.Error.Message)
+			}
+		} else {
 			var parsed struct {
 				Resources []json.RawMessage `json:"resources"`
 			}
-			if json.Unmarshal(resp.Result, &parsed) == nil {
-				cache.Resources = parsed.Resources
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				return nil, err
 			}
+			cache.Resources = parsed.Resources
 		}
-		if resp, err := bp.call(ctx, "resources/templates/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
+
+		resp, err = bp.call(ctx, "resources/templates/list", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if resp.Error.Code != -32601 {
+				return nil, fmt.Errorf("resources/templates/list error (%d): %s", resp.Error.Code, resp.Error.Message)
+			}
+		} else {
 			var parsed struct {
 				ResourceTemplates []json.RawMessage `json:"resourceTemplates"`
 			}
-			if json.Unmarshal(resp.Result, &parsed) == nil {
-				cache.ResourceTemplates = parsed.ResourceTemplates
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				return nil, err
 			}
+			cache.ResourceTemplates = parsed.ResourceTemplates
 		}
 	}
 
 	if _, hasPrompts := initParsed.Capabilities["prompts"]; hasPrompts {
-		if resp, err := bp.call(ctx, "prompts/list", json.RawMessage(`{}`)); err == nil && resp.Error == nil {
+		resp, err := bp.call(ctx, "prompts/list", json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		if resp.Error != nil {
+			if resp.Error.Code != -32601 {
+				return nil, fmt.Errorf("prompts/list error (%d): %s", resp.Error.Code, resp.Error.Message)
+			}
+		} else {
 			var parsed struct {
 				Prompts []json.RawMessage `json:"prompts"`
 			}
-			if json.Unmarshal(resp.Result, &parsed) == nil {
-				cache.Prompts = parsed.Prompts
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				return nil, err
 			}
+			cache.Prompts = parsed.Prompts
 		}
 	}
 
 	return cache, nil
+}
+
+func (u *MCPUnit) stopIfIdleSession(target *backendProc, reason string) {
+	_ = u.stopInternal(reason, true, target, true)
 }
 
 func (u *MCPUnit) EnsureCache(ctx context.Context, forceRefresh bool) (*ServerCache, error) {
@@ -723,21 +845,27 @@ func (u *MCPUnit) EnsureCache(ctx context.Context, forceRefresh bool) (*ServerCa
 	if forceRefresh || missingCache {
 		c, err := u.fetchMetadataFromProc(ctx, bp)
 		if err != nil {
+			if !wasRunning {
+				u.stopIfIdleSession(bp, "スキーマ取得失敗")
+			}
 			return nil, err
 		}
 		u.mu.Lock()
-		u.cache = c
-		u.mu.Unlock()
-		_ = SaveServerCache(c)
+		if u.cfg.SpecHash() == c.SpecHash {
+			u.cache = c
+			u.mu.Unlock()
+			_ = SaveServerCache(c)
+		} else {
+			u.mu.Unlock()
+		}
 	}
 
 	u.mu.Lock()
 	c := u.cache
-	shouldKill := !wasRunning && u.inFlight == 0
 	u.mu.Unlock()
 
-	if shouldKill {
-		_ = u.Stop("スキーマ取得完了 (自動kill)", true)
+	if !wasRunning {
+		u.stopIfIdleSession(bp, "スキーマ取得完了 (自動kill)")
 	}
 
 	if c == nil {
@@ -899,6 +1027,13 @@ func (u *MCPUnit) handleHeavyRequest(ctx context.Context, msg RPCMessage) ([]byt
 	u.mu.Unlock()
 
 	resp, err := bp.call(ctx, msg.Method, msg.Params)
+	if err != nil && errors.Is(err, errHTTPSessionExpired) {
+		bp, err = u.EnsureRunning(ctx, reason+" (再初期化)", false)
+		if err != nil {
+			return MakeRPCError(msg.ID, -32603, err.Error())
+		}
+		resp, err = bp.call(ctx, msg.Method, msg.Params)
+	}
 	if err != nil {
 		return MakeRPCError(msg.ID, -32603, err.Error())
 	}
@@ -906,6 +1041,31 @@ func (u *MCPUnit) handleHeavyRequest(ctx context.Context, msg RPCMessage) ([]byt
 	resp.JSONRPC = "2.0"
 	resp.ID = msg.ID
 	return json.Marshal(resp)
+}
+
+func (u *MCPUnit) onHTTPSessionExpired(bp *backendProc) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.proc != bp {
+		return
+	}
+	u.proc = nil
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	if u.disconnectTimer != nil {
+		u.disconnectTimer.Stop()
+		u.disconnectTimer = nil
+	}
+	if u.status == "running" || u.status == "starting" {
+		u.status = "idle"
+		u.startedAt = time.Time{}
+		u.reason = "セッション失効 (404)"
+	}
+	if u.logger != nil {
+		u.logger.Printf("セッション失効 %s (404): idle へ戻します", u.name)
+	}
 }
 
 func (u *MCPUnit) onProcessExited(bp *backendProc, waitErr error) {
@@ -967,10 +1127,23 @@ func (u *MCPUnit) markFailed(bp *backendProc, reason string) {
 }
 
 func (u *MCPUnit) Stop(reason string, toIdle bool) error {
+	return u.stopInternal(reason, toIdle, nil, false)
+}
+
+func (u *MCPUnit) stopInternal(reason string, toIdle bool, expectedProc *backendProc, onlyIfIdle bool) error {
 	u.actMu.Lock()
 	defer u.actMu.Unlock()
 
 	u.mu.Lock()
+	bp := u.proc
+	if expectedProc != nil && bp != expectedProc {
+		u.mu.Unlock()
+		return nil
+	}
+	if onlyIfIdle && (u.inFlight != 0 || u.activeClients != 0 || (u.status != "running" && u.status != "starting")) {
+		u.mu.Unlock()
+		return nil
+	}
 	if u.idleTimer != nil {
 		u.idleTimer.Stop()
 		u.idleTimer = nil
@@ -979,7 +1152,6 @@ func (u *MCPUnit) Stop(reason string, toIdle bool) error {
 		u.disconnectTimer.Stop()
 		u.disconnectTimer = nil
 	}
-	bp := u.proc
 	if bp == nil || (u.status != "running" && u.status != "starting") {
 		if toIdle {
 			u.status = "idle"
@@ -998,23 +1170,29 @@ func (u *MCPUnit) Stop(reason string, toIdle bool) error {
 	u.mu.Unlock()
 
 	stdin, pid := bp.requestStop()
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if pid > 0 {
-		signalTerminateProcessGroup(pid)
-	}
-
-	select {
-	case <-bp.exited:
-	case <-time.After(StopGrace):
-		bp.procMu.Lock()
-		killPid := bp.pid
-		bp.procMu.Unlock()
-		if killPid > 0 {
-			signalKillProcessGroup(killPid)
+	if bp.isHTTP {
+		bp.cancelHTTPRequests()
+		bp.closeHTTPSession()
+		bp.markExited(nil)
+	} else {
+		if stdin != nil {
+			_ = stdin.Close()
 		}
-		<-bp.exited
+		if pid > 0 {
+			signalTerminateProcessGroup(pid)
+		}
+
+		select {
+		case <-bp.exited:
+		case <-time.After(StopGrace):
+			bp.procMu.Lock()
+			killPid := bp.pid
+			bp.procMu.Unlock()
+			if killPid > 0 {
+				signalKillProcessGroup(killPid)
+			}
+			<-bp.exited
+		}
 	}
 
 	u.mu.Lock()
@@ -1106,7 +1284,9 @@ func (u *MCPUnit) Snapshot() UnitStatus {
 		idleStr = d.String()
 	}
 	cmdStr := u.cfg.Command
-	if len(u.cfg.Args) > 0 {
+	if u.cfg.IsHTTP() {
+		cmdStr = u.cfg.URL
+	} else if len(u.cfg.Args) > 0 {
 		cmdStr += " " + strings.Join(u.cfg.Args, " ")
 	}
 	return UnitStatus{
