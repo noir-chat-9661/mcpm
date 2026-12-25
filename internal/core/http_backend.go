@@ -107,6 +107,30 @@ func (bp *backendProc) logHTTPf(format string, args ...any) {
 	}
 }
 
+func (bp *backendProc) cancelHTTPRequests() {
+	bp.procMu.Lock()
+	cancel := bp.httpCancel
+	bp.procMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (bp *backendProc) withHTTPContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	bp.procMu.Lock()
+	hctx := bp.httpCtx
+	bp.procMu.Unlock()
+	if hctx == nil {
+		return ctx, func() {}
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(hctx, cancel)
+	return reqCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (bp *backendProc) newHTTPRequest(ctx context.Context, method string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, bp.httpURL, body)
 	if err != nil {
@@ -129,7 +153,9 @@ func (bp *backendProc) sendHTTPRaw(line []byte) error {
 	if len(trimmed) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	baseCtx, cancelTimeout := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelTimeout()
+	ctx, cancel := bp.withHTTPContext(baseCtx)
 	defer cancel()
 
 	req, err := bp.newHTTPRequest(ctx, http.MethodPost, bytes.NewReader(trimmed))
@@ -173,6 +199,9 @@ func (bp *backendProc) callHTTP(ctx context.Context, method string, params json.
 	default:
 	}
 
+	reqCtx, cancelReq := bp.withHTTPContext(ctx)
+	defer cancelReq()
+
 	seqID := bp.seq.Add(1)
 	idBytes, _ := json.Marshal(seqID)
 	reqMsg := RPCMessage{
@@ -186,7 +215,7 @@ func (bp *backendProc) callHTTP(ctx context.Context, method string, params json.
 		return RPCMessage{}, err
 	}
 
-	req, err := bp.newHTTPRequest(ctx, http.MethodPost, bytes.NewReader(raw))
+	req, err := bp.newHTTPRequest(reqCtx, http.MethodPost, bytes.NewReader(raw))
 	if err != nil {
 		return RPCMessage{}, err
 	}
@@ -196,7 +225,7 @@ func (bp *backendProc) callHTTP(ctx context.Context, method string, params json.
 	sentSID := bp.getSessionID()
 	resp, err := bp.httpClient.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !bp.isStopping() {
 			cancelParams, _ := json.Marshal(map[string]any{"requestId": seqID})
 			cancelNotif, _ := json.Marshal(RPCMessage{
 				JSONRPC: "2.0",

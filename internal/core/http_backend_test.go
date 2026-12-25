@@ -553,3 +553,100 @@ func TestStreamableHTTPRefreshPreservesResourcesAndPromptsOn503(t *testing.T) {
 		t.Fatalf("expected resources and prompts cache to be preserved, err=%v, c=%+v", err, cAfter)
 	}
 }
+
+func TestStreamableHTTPStopCancelsInFlightSSEWithoutSessionID(t *testing.T) {
+	t.Setenv("MCPM_HOME", t.TempDir())
+	if err := EnsureHomeDir(); err != nil {
+		t.Fatal(err)
+	}
+
+	sseStarted := make(chan struct{})
+	sseCanceled := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var msg RPCMessage
+		_ = json.Unmarshal(body, &msg)
+
+		if msg.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+
+		// Intentionally do NOT set Mcp-Session-Id
+		switch msg.Method {
+		case "initialize":
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "tools/list":
+			res, _ := MakeRPCResult(msg.ID, map[string]any{
+				"tools": []map[string]any{{"name": "slow_sse", "inputSchema": map[string]any{"type": "object"}}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(res)
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(sseStarted)
+			<-r.Context().Done()
+			close(sseCanceled)
+		}
+	}))
+	defer srv.Close()
+
+	unit := NewMCPUnit("sse-cancel", ServerConfig{URL: srv.URL}, "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	callReq, _ := json.Marshal(RPCMessage{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("99"),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"slow_sse","arguments":{}}`),
+	})
+
+	callDone := make(chan []byte, 1)
+	go func() {
+		raw, _ := unit.HandleMessage(ctx, callReq)
+		callDone <- raw
+	}()
+
+	select {
+	case <-sseStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE request to start")
+	}
+
+	if err := unit.Stop("mcpm close", true); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if st := unit.Snapshot().Status; st != "idle" {
+		t.Fatalf("expected idle after Stop, got %s", st)
+	}
+
+	select {
+	case <-sseCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight SSE connection was not canceled on Stop")
+	}
+
+	select {
+	case raw := <-callDone:
+		var msg RPCMessage
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			t.Fatalf("unmarshal canceled response: %v", err)
+		}
+		if msg.Error == nil {
+			t.Fatalf("expected RPC error after Stop, got result: %s", string(raw))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleMessage did not return after Stop")
+	}
+}

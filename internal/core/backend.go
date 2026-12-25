@@ -47,6 +47,8 @@ type backendProc struct {
 	httpURL     string
 	httpHeaders map[string]string
 	httpClient  *http.Client
+	httpCtx     context.Context
+	httpCancel  context.CancelFunc
 	sessionMu   sync.Mutex
 	sessionID   string
 	protocolVer string
@@ -81,6 +83,7 @@ func (bp *backendProc) isStopping() bool {
 
 func (bp *backendProc) markExited(err error) {
 	bp.closeOnce.Do(func() {
+		bp.cancelHTTPRequests()
 		bp.exitErr = err
 		close(bp.exited)
 		bp.pendMu.Lock()
@@ -443,6 +446,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 		bp.httpURL = strings.TrimSpace(cfg.URL)
 		bp.httpHeaders = cfg.Headers
 		bp.httpClient = newHTTPClient()
+		bp.httpCtx, bp.httpCancel = context.WithCancel(context.Background())
 		bp.procMu.Unlock()
 		_, _ = fmt.Fprintf(lf, "transport=streamable-http url=%s\n", bp.httpURL)
 	} else {
@@ -510,6 +514,7 @@ func (u *MCPUnit) spawnAndInit(initCtx context.Context, bp *backendProc, res *st
 
 	abortStart := func(err error) {
 		if bp.isHTTP {
+			bp.cancelHTTPRequests()
 			bp.closeHTTPSession()
 			bp.markExited(err)
 		} else {
@@ -1166,6 +1171,7 @@ func (u *MCPUnit) stopInternal(reason string, toIdle bool, expectedProc *backend
 
 	stdin, pid := bp.requestStop()
 	if bp.isHTTP {
+		bp.cancelHTTPRequests()
 		bp.closeHTTPSession()
 		bp.markExited(nil)
 	} else {
